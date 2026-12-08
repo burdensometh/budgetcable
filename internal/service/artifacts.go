@@ -183,11 +183,12 @@ func (s *Service) download(w http.ResponseWriter, r *http.Request, tenant string
 		return
 	}
 	result := s.engine.Send(r.Context(), reader, target, grant, handle)
-	handle.Finish(result.State, result.Reason)
+	state := observe.State(result.State)
+	handle.Finish(state, result.Reason)
 	if result.Err == nil {
 		return
 	}
-	if result.State != observe.Canceled {
+	if state != observe.Canceled {
 		s.logger.Warn("transfer ended early", "session", handle.ID(), "reason", result.Reason,
 			"written", result.Written, "error", result.Err)
 	}

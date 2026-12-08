@@ -41,14 +41,16 @@ type Request struct {
 }
 
 type Counters struct {
-	Read        int64  `json:"read_bytes"`
-	ReadOps     uint64 `json:"read_ops"`
-	ObjectOpens uint64 `json:"object_opens"`
-	Written     int64  `json:"written_bytes"`
-	WriteOps    uint64 `json:"write_ops"`
-	Flushes     uint64 `json:"flushes"`
-	Buffered    int64  `json:"buffered_bytes"`
-	Peak        int64  `json:"peak_buffered_bytes"`
+	Read          int64  `json:"read_bytes"`
+	ReadOps       uint64 `json:"read_ops"`
+	ObjectOpens   uint64 `json:"object_opens"`
+	Written       int64  `json:"written_bytes"`
+	WriteOps      uint64 `json:"write_ops"`
+	Flushes       uint64 `json:"flushes"`
+	Buffered      int64  `json:"buffered_bytes"`
+	Peak          int64  `json:"peak_buffered_bytes"`
+	WindowResizes uint64 `json:"window_resizes,omitempty"`
+	Reclaimed     int64  `json:"reclaimed_bytes,omitempty"`
 }
 
 type Session struct {
@@ -215,6 +217,17 @@ func (h Handle) Write(n int, freed int) {
 		v.Written += int64(n)
 		v.WriteOps++
 		v.Buffered = max(0, v.Buffered-int64(freed))
+	})
+}
+
+// Resize records that a transfer window changed shape at runtime.
+func (h Handle) Resize(_, _ int, reclaimed int64) {
+	h.change(func(v *Session) {
+		v.WindowResizes++
+		if reclaimed > 0 {
+			v.Reclaimed += reclaimed
+			v.Buffered = max(0, v.Buffered-reclaimed)
+		}
 	})
 }
 

@@ -79,3 +79,92 @@ func TestPauseRejectsAndRestoreReopens(t *testing.T) {
 	}
 	admitted.Release()
 }
+
+func TestRereserveShrinksActiveLeases(t *testing.T) {
+	cfg := policy.Default()
+	cfg.Transfer.ChunkBytes = 4 * policy.KiB
+	cfg.Transfer.WindowChunks = 4 // 16 KiB window
+	m, err := policy.New(cfg, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := New(m)
+
+	// Six large transfers reserve the full window each: 6 * 16 KiB.
+	const window = 16 * policy.KiB
+	leases := make([]*Lease, 0, 6)
+	for i := 0; i < 6; i++ {
+		lease, err := g.Acquire(context.Background(), Request{Tenant: "slow", Size: 1 << 20})
+		if err != nil {
+			t.Fatalf("admit %d: %v", i, err)
+		}
+		leases = append(leases, lease)
+	}
+	if got := g.Status().Total.ReservedBytes; got != 6*window {
+		t.Fatalf("reserved before derating = %d, want %d", got, 6*window)
+	}
+
+	// Lower the budgets and the transfer window while the six transfers run.
+	cfg.Global.Bytes = 32 * policy.KiB
+	cfg.DefaultTenant.Bytes = 32 * policy.KiB
+	cfg.Transfer.WindowChunks = 1 // 4 KiB window
+	if _, err := m.Apply(1, cfg); err != nil {
+		t.Fatalf("apply derating: %v", err)
+	}
+	g.Reevaluate()
+
+	if got := g.Status().Total.ReservedBytes; got != 6*4*policy.KiB {
+		t.Fatalf("reserved after derating = %d, want %d", got, 6*4*policy.KiB)
+	}
+	if g.Status().OverLimit {
+		t.Fatal("gate should not report over-limit after rereservation")
+	}
+
+	// The third tenant now gets admitted immediately within the new budget.
+	third, err := g.Acquire(context.Background(), Request{Tenant: "fast", Size: 8})
+	if err != nil {
+		t.Fatalf("third tenant admission: %v", err)
+	}
+	if third.Grant().Reservation != 8 {
+		t.Fatalf("third reservation = %d, want 8", third.Grant().Reservation)
+	}
+	third.Release()
+
+	for _, lease := range leases {
+		lease.Release()
+	}
+	if total := g.Status().Total; total != (Usage{}) {
+		t.Fatalf("leaked leases after release: %+v", total)
+	}
+}
+
+func TestRereserveGrowsWithOriginalSize(t *testing.T) {
+	cfg := policy.Default()
+	cfg.Transfer.ChunkBytes = 4 * policy.KiB
+	cfg.Transfer.WindowChunks = 1 // 4 KiB window
+	m, err := policy.New(cfg, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := New(m)
+
+	// An 8 KiB request is capped at the 4 KiB window initially.
+	lease, err := g.Acquire(context.Background(), Request{Tenant: "a", Size: 8 * policy.KiB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lease.Grant().Reservation; got != 4*policy.KiB {
+		t.Fatalf("initial reservation = %d, want 4 KiB", got)
+	}
+
+	cfg.Transfer.WindowChunks = 4 // 16 KiB window
+	if _, err := m.Apply(1, cfg); err != nil {
+		t.Fatal(err)
+	}
+	g.Reevaluate()
+	// The lease remembers its 8 KiB request and grows only up to that.
+	if got := lease.Grant().Reservation; got != 8*policy.KiB {
+		t.Fatalf("grown reservation = %d, want 8 KiB (capped by request size)", got)
+	}
+	lease.Release()
+}

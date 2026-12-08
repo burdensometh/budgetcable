@@ -47,6 +47,7 @@ type Service struct {
 	audits      *auditLedger
 	activity    *connections
 	logger      *slog.Logger
+	releaser    *memoryReleaser
 	requestSeq  atomic.Uint64
 	starting    time.Time
 	accepting   atomic.Bool
@@ -62,19 +63,24 @@ func New(cfg Config) (*Service, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	releaser := newMemoryReleaser(memoryReleaseDelay)
+	engine := stream.New()
+	engine.Watcher = newTransferWatcher(cfg.Manager)
+	engine.MemoryReleaser = releaser
 	s := &Service{
 		store:       cfg.Store,
 		manager:     cfg.Manager,
 		gate:        admission.New(cfg.Manager),
 		registry:    cfg.Registry,
 		sampler:     cfg.Sampler,
-		engine:      stream.New(),
+		engine:      engine,
 		open:        cursor.UseStore(cfg.Store),
 		creds:       cfg.Credentials.clone(),
 		uploads:     make(chan struct{}, cfg.Uploads),
 		audits:      newAuditLedger(256),
 		activity:    newConnections(cfg.Registry.RunID()),
 		logger:      cfg.Logger,
+		releaser:    releaser,
 		inspections: make(chan struct{}, 2),
 		starting:    time.Now().UTC(),
 	}
@@ -85,6 +91,7 @@ func New(cfg Config) (*Service, error) {
 func (s *Service) CloseAdmission() {
 	if s.accepting.Swap(false) {
 		s.gate.Close()
+		s.releaser.Stop()
 	}
 }
 

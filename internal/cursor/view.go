@@ -119,6 +119,24 @@ func (r *Reader) Position() int64 {
 	return r.position
 }
 
+// Seek repositions the reader at an export offset so spans whose buffered
+// copies were reclaimed under memory pressure can be re-read from the
+// immutable underlying objects. Only absolute seeks (io.SeekStart) are
+// supported.
+func (r *Reader) Seek(offset int64, whence int) (int64, error) {
+	if r.closed {
+		return 0, ErrClosed
+	}
+	if whence != io.SeekStart {
+		return 0, fmt.Errorf("%w: only absolute seeks are supported", ErrView)
+	}
+	if offset < r.view.Span.Start || offset >= r.view.Span.End {
+		return 0, fmt.Errorf("%w: seek %d outside span %d-%d", ErrView, offset, r.view.Span.Start, r.view.Span.End)
+	}
+	r.position = offset
+	return offset, nil
+}
+
 func (r *Reader) Remaining() int64 {
 	return r.view.Span.End - r.position
 }

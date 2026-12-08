@@ -69,6 +69,7 @@ type Lease struct {
 	gate   *Gate
 	tenant string
 	grant  Grant
+	size   int64
 	once   sync.Once
 }
 
@@ -77,7 +78,7 @@ func (l *Lease) Grant() Grant {
 }
 
 func (l *Lease) Release() {
-	l.once.Do(func() { l.gate.release(l.tenant, l.grant.Reservation) })
+	l.once.Do(func() { l.gate.release(l) })
 }
 
 type waiter struct {
@@ -97,6 +98,7 @@ type Gate struct {
 	tenants map[string]Usage
 	queue   *list.List
 	count   Count
+	active  map[*Lease]struct{}
 	closed  bool
 }
 
@@ -105,6 +107,7 @@ func New(manager *policy.Manager) *Gate {
 		manager: manager,
 		tenants: make(map[string]Usage),
 		queue:   list.New(),
+		active:  make(map[*Lease]struct{}),
 	}
 }
 
@@ -141,11 +144,14 @@ func (g *Gate) grant(request Request, s policy.Snapshot, now time.Time, started 
 	g.count.Granted++
 	wait := now.Sub(started)
 	g.count.WaitNanos += uint64(wait)
-	return &Lease{
+	lease := &Lease{
 		gate:   g,
 		tenant: request.Tenant,
 		grant:  Grant{Revision: s.Revision, Transfer: t, Reservation: n, Wait: wait},
+		size:   request.Size,
 	}
+	g.active[lease] = struct{}{}
+	return lease
 }
 
 func (g *Gate) remove(w *waiter) {
@@ -298,23 +304,51 @@ func (g *Gate) Acquire(ctx context.Context, request Request) (*Lease, error) {
 	}
 }
 
-func (g *Gate) release(tenant string, amount int64) {
+func (g *Gate) release(lease *Lease) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	u := g.tenants[tenant]
+	if _, ok := g.active[lease]; !ok {
+		return
+	}
+	delete(g.active, lease)
+	amount := lease.grant.Reservation
+	u := g.tenants[lease.tenant]
 	u.Sessions--
 	u.ReservedBytes -= amount
-	g.putUsage(tenant, u)
+	g.putUsage(lease.tenant, u)
 	g.total.Sessions--
 	g.total.ReservedBytes -= amount
 	g.count.Finished++
 	g.drain(g.manager.Current())
 }
 
+// rereserve recomputes every active lease against the current transfer
+// window. Leases keep their original request size so a later shrink can
+// tighten the reservation again; reservations only ever move with the
+// window, never with tenant byte limits.
+func (g *Gate) rereserve(s policy.Snapshot) {
+	t := s.Config.Transfer
+	for lease := range g.active {
+		current := lease.grant.Reservation
+		updated := reservation(lease.size, t)
+		if updated == current {
+			continue
+		}
+		delta := updated - current
+		u := g.tenants[lease.tenant]
+		u.ReservedBytes += delta
+		g.putUsage(lease.tenant, u)
+		g.total.ReservedBytes += delta
+		lease.grant.Reservation = updated
+	}
+}
+
 func (g *Gate) Reevaluate() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.drain(g.manager.Current())
+	current := g.manager.Current()
+	g.rereserve(current)
+	g.drain(current)
 }
 
 func (g *Gate) Close() {
