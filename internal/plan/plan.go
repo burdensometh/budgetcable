@@ -57,6 +57,18 @@ type Summary struct {
 	PublishedAt time.Time `json:"published_at"`
 }
 
+// Tombstone records the most recent removal of a plan name. HTTP date
+// validators only carry one-second resolution, so a replacement published in
+// the same wall-clock second as a removed version must be stamped strictly
+// later to remain distinguishable from the bytes it replaced.
+type Tombstone struct {
+	Tenant      string    `json:"tenant"`
+	Name        string    `json:"name"`
+	Identity    string    `json:"identity"`
+	PublishedAt time.Time `json:"published_at"`
+	RemovedAt   time.Time `json:"removed_at"`
+}
+
 func (m Manifest) Summary() Summary {
 	return Summary{m.Name, m.Size, m.MediaType, m.Identity, m.PublishedAt}
 }

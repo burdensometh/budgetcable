@@ -59,6 +59,10 @@ func (s *Store) path(tenant, name string) string {
 	return filepath.Join(s.manifestDir(tenant), name+".json")
 }
 
+func (s *Store) tombstonePath(tenant, name string) string {
+	return filepath.Join(s.manifestDir(tenant), name+".tomb")
+}
+
 type contextReader struct {
 	ctx context.Context
 	src io.Reader
@@ -267,6 +271,17 @@ func (s *Store) Publish(ctx context.Context, tenant string, d Draft) (Manifest, 
 	} else if !errors.Is(err, ErrNotFound) {
 		return Manifest{}, false, err
 	}
+	// The name was previously removed. A different identity reusing it must be
+	// stamped past the removed version's second so second-resolution HTTP date
+	// validators can tell the new bytes from the ones clients may still cache.
+	tombPath := s.tombstonePath(tenant, d.Name)
+	if t, err := readTombstone(tombPath, tenant, d.Name); err == nil {
+		if t.Identity != m.Identity {
+			m.PublishedAt = successorTime(s.now(), t.PublishedAt)
+		}
+	} else if !errors.Is(err, ErrNotFound) {
+		return Manifest{}, false, err
+	}
 	if err := s.checkObjects(ctx, m); err != nil {
 		return Manifest{}, false, err
 	}
@@ -274,6 +289,9 @@ func (s *Store) Publish(ctx context.Context, tenant string, d Draft) (Manifest, 
 		return Manifest{}, false, err
 	}
 	if err := writeManifest(ctx, dir, path, m); err != nil {
+		return Manifest{}, false, err
+	}
+	if err := removeFile(tombPath, dir); err != nil {
 		return Manifest{}, false, err
 	}
 	return m, true, nil
@@ -306,12 +324,86 @@ func writeManifest(ctx context.Context, dir, path string, m Manifest) error {
 	return syncDir(dir)
 }
 
+// successorTime keeps replacement exports distinguishable through the
+// one-second resolution of HTTP date validators. A removed version's
+// tombstone forces the replacement into a later whole second; otherwise the
+// supplied wall-clock time is used unchanged.
+func successorTime(now, removedAt time.Time) time.Time {
+	now = now.UTC()
+	if removedAt.IsZero() {
+		return now
+	}
+	limit := removedAt.UTC().Truncate(time.Second).Add(time.Second)
+	if now.Before(limit) {
+		return limit
+	}
+	return now
+}
+
+func readTombstone(path, tenant, name string) (Tombstone, error) {
+	fi, err := inspectRegular(path)
+	if err != nil {
+		return Tombstone{}, err
+	}
+	if fi.Size() > MaxManifestBytes {
+		return Tombstone{}, ErrCorrupt
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return Tombstone{}, err
+	}
+	defer file.Close()
+	var t Tombstone
+	if err := json.NewDecoder(io.LimitReader(file, MaxManifestBytes+1)).Decode(&t); err != nil {
+		return Tombstone{}, fmt.Errorf("%w: %v", ErrCorrupt, err)
+	}
+	if t.Tenant != tenant || t.Name != name || !ValidDigest(t.Identity) ||
+		t.PublishedAt.IsZero() || t.RemovedAt.IsZero() {
+		return Tombstone{}, fmt.Errorf("%w: tombstone header", ErrCorrupt)
+	}
+	return t, nil
+}
+
+func writeTombstone(ctx context.Context, dir, path string, t Tombstone) error {
+	f, err := os.CreateTemp(dir, ".manifest-*.tmp")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	defer f.Close()
+	if err := json.NewEncoder(f).Encode(t); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+func removeFile(path, dir string) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return syncDir(dir)
+}
+
 func (s *Store) Delete(tenant, name, etag string) error {
 	if !ValidName(tenant) || !ValidName(name) || etag == "" {
 		return ErrInvalid
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	dir := s.manifestDir(tenant)
 	path := s.path(tenant, name)
 	m, err := readManifest(path, tenant, name)
 	if err != nil {
@@ -320,10 +412,16 @@ func (s *Store) Delete(tenant, name, etag string) error {
 	if m.ETag() != etag {
 		return ErrConflict
 	}
-	if err := os.Remove(path); err != nil {
+	// Persist the removed version before its manifest disappears so a
+	// same-second replacement can be forced into a distinguishable second.
+	tomb := Tombstone{
+		Tenant: tenant, Name: name, Identity: m.Identity,
+		PublishedAt: m.PublishedAt, RemovedAt: s.now().UTC(),
+	}
+	if err := writeTombstone(context.Background(), dir, s.tombstonePath(tenant, name), tomb); err != nil {
 		return err
 	}
-	return syncDir(s.manifestDir(tenant))
+	return removeFile(path, dir)
 }
 
 func (s *Store) List(tenant, after string, limit int) (Page, error) {

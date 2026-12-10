@@ -20,6 +20,8 @@ type TenantStorage struct {
 	ObjectBytes    int64  `json:"object_bytes"`
 	PlanFiles      int64  `json:"plan_files"`
 	PlanBytes      int64  `json:"plan_bytes"`
+	TombstoneFiles int64  `json:"tombstone_files"`
+	TombstoneBytes int64  `json:"tombstone_bytes"`
 	TemporaryFiles int64  `json:"temporary_files"`
 	TemporaryBytes int64  `json:"temporary_bytes"`
 	Unrecognized   int64  `json:"unrecognized"`
@@ -40,6 +42,7 @@ const (
 	unknownFile fileClass = iota
 	objectFile
 	planFile
+	tombstoneFile
 	temporaryFile
 )
 
@@ -50,6 +53,9 @@ func classify(name string, inObjects bool) fileClass {
 	if !inObjects {
 		if label, ok := strings.CutSuffix(name, ".json"); ok && ValidName(label) {
 			return planFile
+		}
+		if label, ok := strings.CutSuffix(name, ".tomb"); ok && ValidName(label) {
+			return tombstoneFile
 		}
 	}
 	prefix := ".manifest-"
@@ -144,6 +150,9 @@ func scanTenant(ctx context.Context, dir string, objects bool, limit int, out *T
 		case planFile:
 			out.PlanFiles++
 			out.PlanBytes += fi.Size()
+		case tombstoneFile:
+			out.TombstoneFiles++
+			out.TombstoneBytes += fi.Size()
 		case temporaryFile:
 			out.TemporaryFiles++
 			out.TemporaryBytes += fi.Size()

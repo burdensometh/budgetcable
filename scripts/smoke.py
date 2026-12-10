@@ -80,6 +80,50 @@ def run(data, admin, pid):
     assert status == 200 and verified["complete"] and verified["healthy"]
     assert verified["checked_bytes"] == len(left) + len(right)
 
+    # Replace the export under the same name within one wall-clock second. An
+    # old client that only retained the date and a downloaded prefix must be
+    # steered to the complete new entity instead of a spliced tail or a 304.
+    old_date = headers["Last-Modified"]
+    replacement_bytes = b"REPLACED-" + right
+    replacement_digest = sha256(replacement_bytes).hexdigest()
+    assert call(data, "PUT", "/v1/alpha/objects/" + replacement_digest, "alpha",
+                replacement_bytes)[0] == 201
+    assert call(data, "DELETE", "/v1/alpha/plans/sample", "alpha",
+                headers={"If-Match": tag})[0] == 204
+    replacement_draft = {
+        "name": "sample",
+        "segments": [{"object": replacement_digest, "offset": 0, "length": len(replacement_bytes)}],
+    }
+    status, headers2, replacement_manifest = call(data, "POST", "/v1/alpha/plans", "alpha",
+                                                   replacement_draft)
+    assert status == 201 and replacement_manifest["identity"] != manifest["identity"]
+    new_tag = headers2["Etag"]
+    assert new_tag != tag
+
+    status, headers3, fetched = call(data, "GET", export, "alpha")
+    assert status == 200 and fetched == replacement_bytes and headers3["Etag"] == new_tag
+    assert headers3["Last-Modified"] != old_date
+
+    # Date-only range resume against the removed version returns the full file.
+    status, headers3, spliced = call(data, "GET", export, "alpha",
+                                     headers={"Range": "bytes=4-", "If-Range": old_date})
+    assert status == 200 and spliced == replacement_bytes
+    assert "Content-Range" not in headers3
+
+    # A current ETag in If-Range still resumes precisely on the new file.
+    status, headers3, tail = call(data, "GET", export, "alpha",
+                                  headers={"Range": "bytes=9-", "If-Range": new_tag})
+    assert status == 206 and tail == replacement_bytes[9:]
+    assert headers3["Content-Range"] == f"bytes 9-{len(replacement_bytes) - 1}/{len(replacement_bytes)}"
+
+    # The stale cached copy must be refetched, not treated as current.
+    assert call(data, "GET", export, "alpha",
+                headers={"If-Modified-Since": old_date})[0] == 200
+    assert call(data, "GET", export, "alpha",
+                headers={"If-None-Match": new_tag})[0] == 304
+    assert call(data, "GET", export, "alpha",
+                headers={"If-Unmodified-Since": old_date})[0] == 412
+
     address = "/admin/v1/policy"
     _, _, before = call(admin, "GET", address, "admin")
     cfg = before["config"]

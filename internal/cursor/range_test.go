@@ -34,6 +34,67 @@ func TestConditionOrder(t *testing.T) {
 	}
 }
 
+func TestSameSecondReplacementDateValidators(t *testing.T) {
+	// The store guarantees a replacement lands in a strictly later whole
+	// second, so an old client holding only a date must be steered to the full
+	// new entity while strong (ETag) validators stay precise.
+	oldSecond := time.Unix(1600000000, 0).UTC()
+	newSecond := oldSecond.Add(time.Second)
+	oldEntity := Entity{ETag: `"old"`, Modified: oldSecond, Length: 10}
+	newEntity := Entity{ETag: `"new"`, Modified: newSecond, Length: 12}
+	oldDate := oldSecond.Format(http.TimeFormat)
+	newDate := newSecond.Format(http.TimeFormat)
+
+	// Range + stale If-Range date: full new entity, never a spliced tail.
+	h := http.Header{}
+	h.Set("Range", "bytes=5-")
+	h.Set("If-Range", oldDate)
+	if d := Decide(h, newEntity); d.Status != http.StatusOK || d.Partial || d.Span != (Span{0, 12}) {
+		t.Fatalf("stale If-Range resume: %+v", d)
+	}
+	// If-Range carrying the current ETag still enables an exact resume.
+	h.Set("If-Range", `"new"`)
+	if d := Decide(h, newEntity); d.Status != http.StatusPartialContent || d.Span != (Span{5, 12}) {
+		t.Fatalf("strong If-Range resume: %+v", d)
+	}
+
+	// Stale cache revalidation by date must not return 304.
+	h = http.Header{}
+	h.Set("If-Modified-Since", oldDate)
+	if d := Decide(h, newEntity); d.Status != http.StatusOK {
+		t.Fatalf("stale If-Modified-Since: %+v", d)
+	}
+	// A current-date revalidation still yields 304 for an unchanged entity.
+	h.Set("If-Modified-Since", newDate)
+	if d := Decide(h, newEntity); d.Status != http.StatusNotModified {
+		t.Fatalf("current If-Modified-Since: %+v", d)
+	}
+
+	// If-Unmodified-Since must reject a client that still expects the old bytes.
+	h = http.Header{}
+	h.Set("If-Unmodified-Since", oldDate)
+	if d := Decide(h, newEntity); d.Status != http.StatusPreconditionFailed {
+		t.Fatalf("stale If-Unmodified-Since: %+v", d)
+	}
+	// Strong validators against the current export remain exact.
+	h = http.Header{}
+	h.Set("If-None-Match", `"new"`)
+	if d := Decide(h, newEntity); d.Status != http.StatusNotModified {
+		t.Fatalf("current If-None-Match: %+v", d)
+	}
+	h = http.Header{}
+	h.Set("If-Match", `"old"`)
+	if d := Decide(h, newEntity); d.Status != http.StatusPreconditionFailed {
+		t.Fatalf("stale If-Match: %+v", d)
+	}
+	// And the previous generation, still served elsewhere, validates itself.
+	h = http.Header{}
+	h.Set("If-None-Match", `"old"`)
+	if d := Decide(h, oldEntity); d.Status != http.StatusNotModified {
+		t.Fatalf("old entity self-validation: %+v", d)
+	}
+}
+
 func TestReaderAcrossDiscontiguousExtents(t *testing.T) {
 	dir := t.TempDir()
 	f, err := os.CreateTemp(dir, "data-")

@@ -38,6 +38,8 @@ For a plan, supply a name and a nonempty `segments` array. Each entry contains t
 
 Every admitted GET returns an `X-Export-Session` and `X-Policy-Revision`. A successful receipt represents the service writing the complete response to the connection. Client confirmation comes from reading all declared bytes and checking their digest. If a source or destination fails partway, the server closes the affected response and retains a failure result.
 
+Removing a plan and publishing different segments under the same name produces a new version. HTTP date validators only carry one-second resolution, so each removal is recorded durably and a replacement published inside the removed version's second is stamped into the next whole second. A client resuming with a stale date therefore receives the complete new entity (an `If-Range` range falls back to `200`, a stale `If-Modified-Since` is not answered `304`, and `If-Unmodified-Since` fails the precondition) instead of a byte range spliced from the new file or a wrongly reused cache. Strong `ETag` validators remain exact for every version, including precise range resumes against the current export.
+
 ## Online controls and observation
 
 The management listener uses the management token. Receive the current policy and the quoted revision from `GET /admin/v1/policy`. Submit a full config to `PUT /admin/v1/policy` with that revision in `If-Match`. A successful update returns a new revision. Preview uses the same config and guard on `POST /admin/v1/policy/preview`. Restore accepts `{"revision":1}` on `POST /admin/v1/policy/restore` with the current revision guard. History and audit are under `/admin/v1/policy/history` and `/admin/v1/policy/audit`.
