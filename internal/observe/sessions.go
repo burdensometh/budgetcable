@@ -55,14 +55,15 @@ type Session struct {
 	ID       string `json:"id"`
 	Sequence uint64 `json:"sequence"`
 	Request
-	State         State     `json:"state"`
-	Revision      uint64    `json:"revision,omitempty"`
-	ReservedBytes int64     `json:"reserved_bytes,omitempty"`
-	Started       time.Time `json:"started"`
-	Granted       time.Time `json:"granted,omitempty"`
-	Updated       time.Time `json:"updated"`
-	Finished      time.Time `json:"finished,omitempty"`
-	Reason        string    `json:"reason,omitempty"`
+	State           State     `json:"state"`
+	Revision        uint64    `json:"revision,omitempty"`
+	ReservedBytes   int64     `json:"reserved_bytes,omitempty"`
+	Started         time.Time `json:"started"`
+	Granted         time.Time `json:"granted,omitempty"`
+	Updated         time.Time `json:"updated"`
+	Finished        time.Time `json:"finished,omitempty"`
+	Reason          string    `json:"reason,omitempty"`
+	CompletionOrder uint64    `json:"completion_order,omitempty"`
 	Counters
 }
 
@@ -78,6 +79,41 @@ type Sessions struct {
 	Next         uint64    `json:"next,omitempty"`
 	Latest       uint64    `json:"latest"`
 	HistoryDrops uint64    `json:"history_drops"`
+}
+
+// Completion is one terminal session ordered by when it finished rather than
+// by when it began. Order is a process-wide monotonic position in the
+// completion stream and is stable for the life of the record, so a reader can
+// resume from a previously returned order without losing late finishes.
+type Completion struct {
+	Order   uint64  `json:"order"`
+	Session Session `json:"session"`
+}
+
+// Gap names a range of completion positions that can no longer be read because
+// the bounded history overwrote them.
+type Gap struct {
+	From uint64 `json:"from"`
+	To   uint64 `json:"to"`
+}
+
+// Completions is one resumable page of the completion stream. Retrying the
+// same after cursor returns the same page while the window still covers it.
+type Completions struct {
+	Entries      []Completion `json:"entries"`
+	Next         uint64       `json:"next,omitempty"`
+	Latest       uint64       `json:"latest"`
+	Oldest       uint64       `json:"oldest"`
+	HistoryDrops uint64       `json:"history_drops"`
+	Gap          *Gap         `json:"gap,omitempty"`
+}
+
+// CompletionFilter selects a resumable slice of the completion stream.
+type CompletionFilter struct {
+	Tenant string
+	State  State
+	Limit  int
+	After  uint64
 }
 
 type Totals struct {
@@ -111,6 +147,8 @@ type Registry struct {
 	mu           sync.RWMutex
 	run          string
 	next         uint64
+	nextOrder    uint64
+	oldestOrder  uint64
 	capActive    int
 	active       map[string]*Session
 	history      []Session
@@ -267,6 +305,12 @@ func (r *Registry) retain(v Session) {
 	if removed := r.history[idx].ID; removed != "" {
 		delete(r.historyIndex, removed)
 		r.latest.HistoryDrops++
+		r.oldestOrder = r.history[idx].CompletionOrder + 1
+	}
+	r.nextOrder++
+	v.CompletionOrder = r.nextOrder
+	if r.oldestOrder == 0 {
+		r.oldestOrder = r.nextOrder
 	}
 	r.history[idx] = v
 	r.historyIndex[v.ID] = idx
@@ -349,6 +393,55 @@ func (r *Registry) List(filter Filter) (Sessions, error) {
 	if len(items) > filter.Limit {
 		result.Entries = items[:filter.Limit]
 		result.Next = result.Entries[len(result.Entries)-1].Sequence
+	}
+	return result, nil
+}
+
+// Completions returns terminal sessions in finish order, resumable through the
+// completion order cursor. The retained ring is walked oldest to newest, so
+// small pages collect every finish in the order it happened regardless of the
+// sessions' start order. A cursor behind the retained window yields a Gap that
+// names the lost positions; the same cursor otherwise returns the same page.
+func (r *Registry) Completions(filter CompletionFilter) (Completions, error) {
+	if filter.Limit < 1 || filter.Limit > 500 {
+		return Completions{}, fmt.Errorf("%w: limit", ErrFilter)
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	result := Completions{
+		Latest:       r.nextOrder,
+		Oldest:       r.oldestOrder,
+		HistoryDrops: r.latest.HistoryDrops,
+	}
+	// A gap only concerns a reader that previously held a cursor; a fresh
+	// reader (after == 0) starts at the current window and relies on
+	// history_drops plus oldest to learn that earlier records were not retained.
+	if r.nextOrder > 0 && filter.After > 0 && filter.After+1 < r.oldestOrder {
+		result.Gap = &Gap{From: filter.After + 1, To: r.oldestOrder - 1}
+	}
+	if r.nextOrder == 0 {
+		result.Entries = []Completion{}
+		return result, nil
+	}
+	entries := make([]Completion, 0, min(filter.Limit, len(r.historyIndex)))
+	for i := 0; i < len(r.history) && len(entries) < filter.Limit; i++ {
+		s := r.history[(r.nextHistory+i)%len(r.history)]
+		if s.CompletionOrder <= filter.After {
+			continue
+		}
+		if filter.Tenant != "" && s.Tenant != filter.Tenant {
+			continue
+		}
+		if filter.State != "" && s.State != filter.State {
+			continue
+		}
+		entries = append(entries, Completion{Order: s.CompletionOrder, Session: s})
+	}
+	result.Entries = entries
+	// A nonempty page always yields a resumable cursor; an empty page means the
+	// caller is current and the next poll reuses the same cursor.
+	if len(entries) > 0 {
+		result.Next = entries[len(entries)-1].Order
 	}
 	return result, nil
 }

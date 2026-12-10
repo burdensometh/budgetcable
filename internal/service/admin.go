@@ -119,6 +119,49 @@ func (s *Service) adminSession(w http.ResponseWriter, r *http.Request) {
 	s.session(w, r, "")
 }
 
+func (s *Service) tenantCompletions(w http.ResponseWriter, r *http.Request, tenant string) {
+	s.listCompletions(w, r, tenant)
+}
+
+func (s *Service) adminCompletions(w http.ResponseWriter, r *http.Request) {
+	tenant := r.URL.Query().Get("tenant")
+	if tenant != "" && !plan.ValidName(tenant) {
+		problem(w, http.StatusBadRequest, "tenant", "invalid tenant parameter")
+		return
+	}
+	s.listCompletions(w, r, tenant)
+}
+
+func (s *Service) listCompletions(w http.ResponseWriter, r *http.Request, tenant string) {
+	limit, err := intParam(r, "limit", 50, 1, 500)
+	if err != nil {
+		problem(w, http.StatusBadRequest, "limit", err.Error())
+		return
+	}
+	after, err := cursorParam(r, "after")
+	if err != nil {
+		problem(w, http.StatusBadRequest, "after", err.Error())
+		return
+	}
+	state, err := observe.MatchState(r.URL.Query().Get("state"))
+	if err != nil {
+		problem(w, http.StatusBadRequest, "state", err.Error())
+		return
+	}
+	if state == observe.Waiting || state == observe.Streaming {
+		problem(w, http.StatusBadRequest, "state", "completions only contain terminal sessions")
+		return
+	}
+	result, err := s.registry.Completions(observe.CompletionFilter{
+		Tenant: tenant, State: state, After: after, Limit: limit,
+	})
+	if err != nil {
+		problem(w, http.StatusBadRequest, "completions", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
 func (s *Service) session(w http.ResponseWriter, r *http.Request, tenant string) {
 	receipt, err := s.registry.Get(tenant, r.PathValue("id"))
 	if err != nil {

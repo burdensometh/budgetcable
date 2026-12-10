@@ -101,6 +101,7 @@ func (s *Service) Data() http.Handler {
 	m.HandleFunc("GET /v1/{tenant}/exports/{name}", s.withTenant(s.download))
 	m.HandleFunc("GET /v1/{tenant}/sessions", s.withTenant(s.tenantSessions))
 	m.HandleFunc("GET /v1/{tenant}/sessions/{id}", s.withTenant(s.tenantSession))
+	m.HandleFunc("GET /v1/{tenant}/completions", s.withTenant(s.tenantCompletions))
 	return s.withRequest(m)
 }
 
@@ -116,6 +117,7 @@ func (s *Service) Admin() http.Handler {
 	m.HandleFunc("GET /admin/v1/resources/interval", s.resourceInterval)
 	m.HandleFunc("GET /admin/v1/sessions", s.adminSessions)
 	m.HandleFunc("GET /admin/v1/sessions/{id}", s.adminSession)
+	m.HandleFunc("GET /admin/v1/completions", s.adminCompletions)
 	m.HandleFunc("GET /admin/v1/policy", s.getPolicy)
 	m.HandleFunc("PUT /admin/v1/policy", s.putPolicy)
 	m.HandleFunc("POST /admin/v1/policy/preview", s.previewPolicy)

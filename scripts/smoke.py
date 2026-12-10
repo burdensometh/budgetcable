@@ -7,6 +7,7 @@ from http.client import HTTPConnection
 import json
 from pathlib import Path
 import subprocess
+import threading
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
@@ -80,6 +81,8 @@ def run(data, admin, pid):
     assert status == 200 and verified["complete"] and verified["healthy"]
     assert verified["checked_bytes"] == len(left) + len(right)
 
+    exercise_completion_stream(data, admin)
+
     address = "/admin/v1/policy"
     _, _, before = call(admin, "GET", address, "admin")
     cfg = before["config"]
@@ -102,6 +105,143 @@ def run(data, admin, pid):
     assert status_view["pid"] == pid and status_view["admission"]["revision"] == restored["revision"]
     return {"pid": pid, "revision": restored["revision"], "length": len(want),
             "digest": sha256(want).hexdigest(), "result": "public smoke passed"}
+
+
+def drain_completions(conn, tenant, token, path, limit):
+    """Read the whole completion stream in small pages using after/next."""
+    cursor = 0
+    pages, seen = [], []
+    while True:
+        status, _, body = call(conn, "GET", f"{path}?after={cursor}&limit={limit}", token)
+        assert status == 200, body
+        pages.append(body)
+        entries = body["entries"]
+        if not entries:
+            assert body.get("next", 0) == 0
+            break
+        orders = [e["order"] for e in entries]
+        assert orders == sorted(orders), "completion pages must stay finish-ordered"
+        seen.extend(entries)
+        assert body["next"] == entries[-1]["order"]
+        cursor = body["next"]
+    return pages, seen
+
+
+def set_transfer_window(admin, chunk_bytes, window_chunks):
+    """Temporarily shrink the transfer window so a large transfer cannot drain
+    before a later, smaller one starts."""
+    status, _, policy_view = call(admin, "GET", "/admin/v1/policy", "admin")
+    assert status == 200
+    cfg, revision = policy_view["config"], policy_view["revision"]
+    cfg["transfer"]["chunk_bytes"] = chunk_bytes
+    cfg["transfer"]["window_chunks"] = window_chunks
+    guard = {"If-Match": f'"{revision}"'}
+    status, _, changed = call(admin, "PUT", "/admin/v1/policy", "admin", cfg, guard)
+    assert status == 200
+    return changed["revision"]
+
+
+def exercise_completion_stream(data, admin):
+    original_revision = set_transfer_window(admin, 4096, 1)
+    try:
+        # A large object backs two range exports: the slow, large download
+        # starts first while a short download started second finishes first.
+        payload = bytes((i * 7 + 3) % 256 for i in range(8 * 1024 * 1024))
+        digest = sha256(payload).hexdigest()
+        route = "/v1/alpha/objects/" + digest
+        assert call(data, "PUT", route, "alpha", payload)[0] == 201
+        draft = {
+            "name": "cable-long",
+            "segments": [{"object": digest, "offset": 0, "length": len(payload)}],
+        }
+        status, _, long_plan = call(data, "POST", "/v1/alpha/plans", "alpha", draft)
+        assert status == 201
+        short_draft = {
+            "name": "cable-short",
+            "segments": [{"object": digest, "offset": 0, "length": 4096}],
+        }
+        assert call(data, "POST", "/v1/alpha/plans", "alpha", short_draft)[0] == 201
+
+        outcomes = {}
+
+        def slow_download():
+            conn = HTTPConnection(data.host, data.port, timeout=15)
+            try:
+                status, headers, body = call(conn, "GET", "/v1/alpha/exports/cable-long", "alpha")
+                assert status == 200 and len(body) == len(payload)
+                outcomes["slow"] = headers["X-Export-Session"]
+            finally:
+                conn.close()
+
+        worker = threading.Thread(target=slow_download)
+        worker.start()
+        # Small head start while the throttled window keeps the long transfer
+        # running. The short request uses its own connection: HTTP/1.1 pipelines
+        # nothing here, so sharing the main connection would queue it behind.
+        sleep(0.02)
+        short_conn = HTTPConnection(data.host, data.port, timeout=15)
+        try:
+            status, headers, short_bytes = call(short_conn, "GET",
+                                                "/v1/alpha/exports/cable-short", "alpha")
+        finally:
+            short_conn.close()
+        assert status == 200 and short_bytes == payload[:4096]
+        short_session = headers["X-Export-Session"]
+        worker.join()
+        slow_session = outcomes["slow"]
+        assert short_session != slow_session
+    finally:
+        # Restore the original transfer policy even if an assertion failed.
+        status, _, current = call(admin, "GET", "/admin/v1/policy", "admin")
+        assert status == 200
+        status, _, restored = call(admin, "POST", "/admin/v1/policy/restore", "admin",
+                                   {"revision": original_revision},
+                                   {"If-Match": f'"{current["revision"]}"'})
+        assert status == 200
+        status, _, after = call(admin, "GET", "/admin/v1/policy", "admin")
+        assert status == 200
+        assert after["config"]["transfer"] == restored["config"]["transfer"]
+
+    _, stream = drain_completions(data, "alpha", "alpha", "/v1/alpha/completions", 1)
+    by_id = {entry["session"]["id"]: entry for entry in stream}
+    assert short_session in by_id and slow_session in by_id, stream
+    # The later-started short download finished first, so its completion order is lower.
+    assert by_id[short_session]["order"] < by_id[slow_session]["order"]
+    for entry in stream:
+        assert entry["session"]["state"] in (
+            "complete", "rejected", "canceled", "source_error", "destination_error")
+        assert entry["session"]["completion_order"] == entry["order"]
+
+    # Retrying any previously seen cursor returns the identical page.
+    first_cursor = stream[0]["order"] - 1
+    status, _, again = call(data, "GET", f"/v1/alpha/completions?after={first_cursor}&limit=1", "alpha")
+    assert status == 200 and again["entries"][0]["order"] == stream[0]["order"]
+    status, _, retry = call(data, "GET", f"/v1/alpha/completions?after={first_cursor}&limit=1", "alpha")
+    assert status == 200 and retry == again
+
+    # A future cursor is an empty wait, not an error or a gap.
+    status, _, waiting = call(data, "GET", "/v1/alpha/completions?after=999999", "alpha")
+    assert status == 200 and waiting["entries"] == [] and waiting.get("gap") is None
+
+    # Non-terminal states are rejected; the completion stream is terminal only.
+    assert call(data, "GET", "/v1/alpha/completions?state=streaming", "alpha")[0] == 400
+
+    # Tenants read only their own completion records.
+    status, _, bravo = call(data, "GET", "/v1/alpha/completions", "bravo")
+    assert status == 401
+    status, _, bravo_own = call(data, "GET", "/v1/bravo/completions", "bravo")
+    assert status == 200 and all(
+        entry["session"]["tenant"] == "bravo" for entry in bravo_own["entries"])
+
+    # The ordinary session list and single-session detail stay available and unchanged.
+    status, _, listed = call(data, "GET", "/v1/alpha/sessions?limit=500", "alpha")
+    assert status == 200
+    list_ids = {entry["id"] for entry in listed["entries"]}
+    assert short_session in list_ids and slow_session in list_ids
+    status, _, detail = call(data, "GET", f"/v1/alpha/sessions/{slow_session}", "alpha")
+    assert status == 200 and detail["id"] == slow_session and detail["state"] == "complete"
+    assert call(data, "GET", f"/v1/bravo/sessions/{slow_session}", "bravo")[0] == 404
+    assert long_plan["identity"]
 
 
 def main():

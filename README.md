@@ -33,10 +33,22 @@ Send the tenant bearer token with each request. These endpoints use the data lis
 | GET, HEAD /v1/{tenant}/exports/{name} | Returns the export or its headers. Supports a single bytes range and HTTP validators. An unsupported range unit falls back to the full entity. |
 | GET /v1/{tenant}/sessions | Lists retained sessions under the tenant with optional `state`, `after`, and `limit`. |
 | GET /v1/{tenant}/sessions/{id} | Returns the selected session and terminal reason when available. |
+| GET /v1/{tenant}/completions | Resumable stream of terminal sessions ordered by when they finished, with `after`, `limit` and optional terminal `state`. |
 
 For a plan, supply a name and a nonempty `segments` array. Each entry contains the file digest `object`, zero-based `offset` and positive `length`. The network export concatenates these spans in submission order. Plan ETags identify the tenant, name, media type and exact ordered ranges. ETags of uploaded objects identify content digests. The optional `media_type` defaults to binary. A two-range example uses `[{"object":"<sha256>","offset":0,"length":12},{"object":"<sha256>","offset":24,"length":8}]`.
 
 Every admitted GET returns an `X-Export-Session` and `X-Policy-Revision`. A successful receipt represents the service writing the complete response to the connection. Client confirmation comes from reading all declared bytes and checking their digest. If a source or destination fails partway, the server closes the affected response and retains a failure result.
+
+### Resumable completion records
+
+The session list is ordered by when sessions started, so it cannot follow late finishes: a slow download opened first but finished last sorts ahead of a short download that finished first. The completion stream solves this independently. Each terminal session receives a process-wide monotonic `order` assigned at finish time, and `GET /v1/{tenant}/completions` returns records strictly in that finish order.
+
+Read the stream in small pages with `limit` (1–500, default 50) and an `after` cursor taken from the previous page's `next` (the last entry's `order`). A nonempty page always carries `next`; an empty page means the caller is current, so polling reuses the same cursor until new finishes appear. Retrying the same `after` while the records remain retained returns the same page. Each entry nests the full session receipt under `session` and repeats its position as `order`; the receipt also carries `completion_order`. The optional `state` accepts only terminal states (`complete`, `rejected`, `canceled`, `source_error`, `destination_error`).
+
+The response reports `latest` (highest order assigned), `oldest` (lowest order still retained) and the cumulative `history_drops` count. Completion records share the bounded receipt history, so old positions are eventually overwritten. If a supplied `after` cursor falls behind the retained window, the response includes `gap: {"from","to"}` naming the inclusive positions that can no longer be read, then continues from `oldest`; resume from the returned records and treat the gap as a permanent hole. A fresh request without `after` never reports a gap and simply starts at the current window. A cursor ahead of `latest` returns an empty page rather than an error.
+
+The management listener exposes the same stream cross-tenant at `GET /admin/v1/completions` with an optional `tenant` filter and management-token authorization. The ordinary `sessions` list and single-session detail remain available and ordered as before. A tenant token only ever reads that tenant's records; any cross-tenant path is rejected as unauthorized.
+
 
 ## Online controls and observation
 
@@ -49,6 +61,7 @@ Configuration keys are `global`, `default_tenant`, `tenants`, `transfer` and `wa
 | /admin/v1/status | PID, server instance, admission, sessions, connections and upload utilization. |
 | /admin/v1/admission | Current slots, reserved payload bytes, queue and grant totals by tenant or globally. |
 | /admin/v1/sessions | Cross-tenant session listing with optional tenant and state filters. |
+| /admin/v1/completions | Cross-tenant completion stream in finish order, with optional tenant and terminal state filters. |
 | /admin/v1/connections | Actual data TCP address pairs and state, with instance-scoped IDs. |
 | /admin/v1/resources | Last sample from Go runtime, procfs and cgroup v2 when readable. |
 | /admin/v1/resources/history | Recent samples by generation. |
