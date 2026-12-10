@@ -21,6 +21,7 @@ import (
 	"budgetcable/internal/plan"
 	"budgetcable/internal/policy"
 	"budgetcable/internal/stream"
+	"budgetcable/internal/throttle"
 )
 
 type Config struct {
@@ -40,6 +41,7 @@ type Service struct {
 	registry    *observe.Registry
 	sampler     *observe.Sampler
 	engine      *stream.Engine
+	throttles   *throttle.Registry
 	open        cursor.Opener
 	creds       Credentials
 	uploads     chan struct{}
@@ -62,13 +64,15 @@ func New(cfg Config) (*Service, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	throttles := throttle.NewRegistry()
 	s := &Service{
 		store:       cfg.Store,
 		manager:     cfg.Manager,
 		gate:        admission.New(cfg.Manager),
 		registry:    cfg.Registry,
 		sampler:     cfg.Sampler,
-		engine:      stream.New(),
+		engine:      stream.New(throttles),
+		throttles:   throttles,
 		open:        cursor.UseStore(cfg.Store),
 		creds:       cfg.Credentials.clone(),
 		uploads:     make(chan struct{}, cfg.Uploads),
@@ -78,8 +82,20 @@ func New(cfg Config) (*Service, error) {
 		inspections: make(chan struct{}, 2),
 		starting:    time.Now().UTC(),
 	}
+	s.syncThrottles()
 	s.accepting.Store(true)
 	return s, nil
+}
+
+// syncThrottles pushes the current policy's per-tenant delivery budgets into
+// the live throttle registry without disturbing established transfers.
+func (s *Service) syncThrottles() {
+	cfg := s.manager.Current().Config
+	rates := make(map[string]int64, len(cfg.Tenants))
+	for name, tenant := range cfg.Tenants {
+		rates[name] = tenant.RateBytesPerSec
+	}
+	s.throttles.Configure(cfg.DefaultTenant.RateBytesPerSec, rates)
 }
 
 func (s *Service) CloseAdmission() {

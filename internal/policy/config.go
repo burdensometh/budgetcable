@@ -18,6 +18,10 @@ const (
 	MaxTenants  = 128
 	MaxBody     = 128 * KiB
 	ByteCeiling = int64(8) << 30
+	// MinRate is the smallest selectable aggregate delivery budget. A zero
+	// rate means the tenant's exports are not throttled.
+	MinRate = int64(64 * KiB)
+	MaxRate = int64(1) << 30
 )
 
 var (
@@ -35,7 +39,10 @@ type Limits struct {
 
 type Tenant struct {
 	Limits
-	Paused bool `json:"paused,omitempty"`
+	// RateBytesPerSec caps the combined delivery rate of all of the tenant's
+	// active export connections. Zero disables the delivery budget.
+	RateBytesPerSec int64 `json:"rate_bytes_per_sec,omitempty"`
+	Paused          bool  `json:"paused,omitempty"`
 }
 
 type Transfer struct {
@@ -124,6 +131,9 @@ func tenantLimits(label string, t Tenant, global Limits, window int64) error {
 	}
 	if !t.Paused && t.Bytes < window {
 		return fmt.Errorf("%w: %s cannot support one transfer window", ErrInvalid, label)
+	}
+	if t.RateBytesPerSec != 0 && (t.RateBytesPerSec < MinRate || t.RateBytesPerSec > MaxRate) {
+		return fmt.Errorf("%w: %s rate budget out of range", ErrInvalid, label)
 	}
 	return nil
 }

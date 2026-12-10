@@ -33,12 +33,19 @@ type Result struct {
 	Written int64
 }
 
-type Engine struct {
-	Now func() time.Time
+// Throttler charges a tenant's aggregate delivery budget before a block is
+// written to a connection. A nil Throttler means delivery is unconstrained.
+type Throttler interface {
+	Wait(ctx context.Context, tenant string, n int64) error
 }
 
-func New() *Engine {
-	return &Engine{Now: time.Now}
+type Engine struct {
+	Now       func() time.Time
+	throttler Throttler
+}
+
+func New(throttler Throttler) *Engine {
+	return &Engine{Now: time.Now, throttler: throttler}
 }
 
 func (e *Engine) Send(ctx context.Context, src Source, dst Destination, grant admission.Grant, receipt observe.Handle) (out Result) {
@@ -69,6 +76,13 @@ func (e *Engine) Send(ctx context.Context, src Source, dst Destination, grant ad
 	for block := range window.pending {
 		if err := ctx.Err(); err != nil {
 			return fail(out, observe.Canceled, "request_ended", err)
+		}
+		// Charge the shared tenant budget before touching the connection so
+		// every connection of the tenant combined stays within the rate.
+		if e.throttler != nil {
+			if err := e.throttler.Wait(ctx, grant.Tenant, int64(len(block))); err != nil {
+				return fail(out, observe.Canceled, "request_ended", err)
+			}
 		}
 		if err := dst.Deadline(e.Now().Add(timeout)); err != nil {
 			return fail(out, observe.DestinationError, "write_deadline", err)

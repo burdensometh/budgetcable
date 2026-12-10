@@ -217,6 +217,7 @@ func (s *Service) putPolicy(w http.ResponseWriter, r *http.Request) {
 		s.policyError(w, err)
 		return
 	}
+	s.syncThrottles()
 	s.gate.Reevaluate()
 	s.recordControl(w, r, "apply", snapshot)
 	setRevision(w, snapshot)
@@ -246,6 +247,7 @@ func (s *Service) restorePolicy(w http.ResponseWriter, r *http.Request) {
 		s.policyError(w, err)
 		return
 	}
+	s.syncThrottles()
 	s.gate.Reevaluate()
 	s.recordControl(w, r, "restore", snapshot)
 	setRevision(w, snapshot)

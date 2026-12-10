@@ -59,6 +59,7 @@ type Request struct {
 }
 
 type Grant struct {
+	Tenant      string
 	Revision    uint64
 	Transfer    policy.Transfer
 	Reservation int64
@@ -144,7 +145,7 @@ func (g *Gate) grant(request Request, s policy.Snapshot, now time.Time, started 
 	return &Lease{
 		gate:   g,
 		tenant: request.Tenant,
-		grant:  Grant{Revision: s.Revision, Transfer: t, Reservation: n, Wait: wait},
+		grant:  Grant{Tenant: request.Tenant, Revision: s.Revision, Transfer: t, Reservation: n, Wait: wait},
 	}
 }
 
