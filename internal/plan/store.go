@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"budgetcable/internal/objectguard"
 )
 
 const maxUploadBuffer = 64 << 10
@@ -23,6 +25,7 @@ type Store struct {
 	maxUpload int64
 	now       func() time.Time
 	mu        sync.RWMutex
+	guard     *objectguard.Guard
 }
 
 func Open(root string, maxUpload int64) (*Store, error) {
@@ -36,7 +39,16 @@ func Open(root string, maxUpload int64) (*Store, error) {
 	if err := os.MkdirAll(absolute, 0700); err != nil {
 		return nil, err
 	}
-	return &Store{root: absolute, maxUpload: maxUpload, now: time.Now}, nil
+	return &Store{root: absolute, maxUpload: maxUpload, now: time.Now, guard: objectguard.New()}, nil
+}
+
+// Guard returns the per-identity replacement coordinator used by read paths
+// to fence transfers that overlap an online recovery.
+func (s *Store) Guard() *objectguard.Guard {
+	if s.guard == nil {
+		s.guard = objectguard.New()
+	}
+	return s.guard
 }
 
 func (s *Store) MaxUpload() int64 {
@@ -113,14 +125,38 @@ func (s *Store) PutObject(ctx context.Context, tenant, digest string, body io.Re
 	}
 
 	path := s.objectPath(tenant, digest)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if stat, err := inspectRegular(path); err == nil {
-		if stat.Size() != written {
-			return Object{}, ErrCorrupt
+	key := objectguard.KeyName(tenant, digest)
+	identity := s.Guard().Key(key)
+	// Serialize recovery commits for this identity only; other objects and
+	// tenants keep uploading and reading concurrently.
+	identity.LockCommit()
+	defer identity.UnlockCommit()
+
+	fi, err := inspectRegular(path)
+	created := false
+	switch {
+	case err == nil && fi.Size() == written:
+		// The length matches, but length alone cannot prove content. A
+		// same-length file may be corrupted while carrying the digest label.
+		matches, hashErr := s.existingContentMatches(path, digest, written)
+		if hashErr != nil {
+			return Object{}, hashErr
 		}
-		return Object{Digest: digest, Size: written}, syncDir(dir)
-	} else if !errors.Is(err, ErrNotFound) {
+		if matches {
+			// A true matching re-upload is idempotent: keep the stored bytes
+			// and discard the freshly streamed temporary file.
+			return Object{Digest: digest, Size: written}, syncDir(dir)
+		}
+		// The stored bytes disagree with the identity even though the length
+		// is right: fall through and recover the object with the verified
+		// upload via an atomic same-path replacement.
+	case err == nil:
+		// The existing file has a different length and therefore cannot be the
+		// content named by this digest; replace the inconsistent record.
+	case errors.Is(err, ErrNotFound):
+		// First publication of this identity.
+		created = true
+	default:
 		return Object{}, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -129,10 +165,35 @@ func (s *Store) PutObject(ctx context.Context, tenant, digest string, body io.Re
 	if err := os.Rename(name, path); err != nil {
 		return Object{}, err
 	}
+	// The path now names the verified replacement. Publish the new generation
+	// before fsyncing the directory: handles and transfers pinned to the old
+	// bytes are fenced/canceled and fail explicitly rather than serving the
+	// corrupted generation, while every new open reads the recovered content.
+	s.Guard().Replace(key)
 	if err := syncDir(dir); err != nil {
 		return Object{}, err
 	}
-	return Object{Digest: digest, Size: written, Created: true}, nil
+	return Object{Digest: digest, Size: written, Created: created}, nil
+}
+
+// existingContentMatches hashes at most size bytes of the stored object and
+// reports whether its SHA-256 equals the identity digest.
+func (s *Store) existingContentMatches(path, digest string, size int64) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	hasher := sha256.New()
+	buf := make([]byte, maxUploadBuffer)
+	n, err := io.CopyBuffer(hasher, io.LimitReader(f, size), buf)
+	if err != nil {
+		return false, err
+	}
+	if n != size {
+		return false, nil
+	}
+	return hex.EncodeToString(hasher.Sum(nil)) == digest, nil
 }
 
 func inspectRegular(path string) (os.FileInfo, error) {

@@ -38,6 +38,22 @@ For a plan, supply a name and a nonempty `segments` array. Each entry contains t
 
 Every admitted GET returns an `X-Export-Session` and `X-Policy-Revision`. A successful receipt represents the service writing the complete response to the connection. Client confirmation comes from reading all declared bytes and checking their digest. If a source or destination fails partway, the server closes the affected response and retains a failure result.
 
+## Online recovery of a corrupted object
+
+An object is identified only by `(tenant, SHA-256 digest)` and lives at `root/<tenant>/objects/<digest>`; the identity and its ETag never change during repair. Inspection can find a source file whose length is correct but whose bytes no longer hash to the digest (`POST /v1/{tenant}/plans/{name}/verify` with `{"mode":"sha256"}` reports `wrong_digest`). Re-issuing `PUT /v1/{tenant}/objects/{digest}` with the original bytes (the upload itself is digest-checked) performs online recovery:
+
+- The uploaded bytes are spooled to a private temp file, fsynced and verified against the digest before anything is published.
+- If the existing file already hashes to the digest, the re-upload is a true idempotent no-op (HTTP 200, same inode); the temp file is discarded.
+- If the existing bytes disagree (including a same-length corruption or a size mismatch), the verified temp file is atomically renamed over the same object path and the directory is fsynced. The recovery call returns HTTP 200 with the unchanged `{"digest","size"}` identity; the artifact is repaired without changing any plan or ETag.
+
+Switch safety is coordinated per object identity (never globally), so other source files and tenants keep serving:
+
+- The atomic rename gives every open file descriptor one consistent inode; new opens after the switch read the recovered bytes.
+- Export transfers register a generation lease over every object their view spans. The switch bumps the generation under a delivery barrier and cancels the leases. Stale handles fail their next `ReadAt`; block writes and flushes are generation-checked under the barrier, so a transfer overlapping the switch either completes against one consistent generation or is torn down as an explicit failure (a non-2xx response, a reset connection, or a body shorter than its declared `Content-Length`).
+- After the recovery PUT returns, sha256 verification is healthy and both full reads and arbitrary single ranges return the original content; concurrent traffic on unrelated objects and tenants is unaffected.
+
+`python3 -B scripts/recovery_check.py --binary bin/budgetcable` reproduces the incident end to end (corrupt same-length file, failed inspection, digest-matching re-upload, repeated full/range reads, a 16-thread reader fleet across the switch, and tenant/sibling isolation checks).
+
 ## Online controls and observation
 
 The management listener uses the management token. Receive the current policy and the quoted revision from `GET /admin/v1/policy`. Submit a full config to `PUT /admin/v1/policy` with that revision in `If-Match`. A successful update returns a new revision. Preview uses the same config and guard on `POST /admin/v1/policy/preview`. Restore accepts `{"revision":1}` on `POST /admin/v1/policy/restore` with the current revision guard. History and audit are under `/admin/v1/policy/history` and `/admin/v1/policy/audit`.

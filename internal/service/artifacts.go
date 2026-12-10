@@ -12,6 +12,7 @@ import (
 
 	"budgetcable/internal/admission"
 	"budgetcable/internal/cursor"
+	"budgetcable/internal/objectguard"
 	"budgetcable/internal/observe"
 	"budgetcable/internal/plan"
 )
@@ -176,13 +177,25 @@ func (s *Service) download(w http.ResponseWriter, r *http.Request, tenant string
 		s.storageError(w, r, err)
 		return
 	}
+	keys := make([]string, 0, len(view.Extents()))
+	seenObjects := make(map[string]struct{})
+	for _, extent := range view.Extents() {
+		if _, ok := seenObjects[extent.Object]; ok {
+			continue
+		}
+		seenObjects[extent.Object] = struct{}{}
+		keys = append(keys, objectguard.KeyName(tenant, extent.Object))
+	}
+	watch := s.store.Guard().Watch(r.Context(), keys)
+	defer watch.Release()
+	target.watch = watch
 	reader, err := cursor.Open(view, s.open)
 	if err != nil {
 		handle.Finish(observe.SourceError, "open_cursor")
 		s.storageError(w, r, err)
 		return
 	}
-	result := s.engine.Send(r.Context(), reader, target, grant, handle)
+	result := s.engine.Send(watch.Context(), reader, target, grant, handle)
 	handle.Finish(result.State, result.Reason)
 	if result.Err == nil {
 		return
@@ -224,6 +237,10 @@ type httpTarget struct {
 	ctrl     *http.ResponseController
 	manifest plan.Manifest
 	decision cursor.Decision
+	// watch fences block writes and flushes against an online recovery
+	// switch for the objects this export spans. Nil for targets without a
+	// guard lease (e.g. unit tests).
+	watch *objectguard.Lease
 }
 
 func newTarget(w http.ResponseWriter, m plan.Manifest, d cursor.Decision) *httpTarget {
@@ -243,6 +260,15 @@ func (t *httpTarget) Start() error {
 	return nil
 }
 
+func (t *httpTarget) Write(b []byte) (int, error) {
+	if t.watch != nil {
+		if err := t.watch.Check(); err != nil {
+			return 0, err
+		}
+	}
+	return t.w.Write(b)
+}
+
 func (t *httpTarget) Deadline(at time.Time) error {
 	err := t.ctrl.SetWriteDeadline(at)
 	if errors.Is(err, http.ErrNotSupported) {
@@ -252,11 +278,12 @@ func (t *httpTarget) Deadline(at time.Time) error {
 }
 
 func (t *httpTarget) Flush() error {
-	return t.ctrl.Flush()
-}
-
-func (t *httpTarget) Write(b []byte) (int, error) {
-	return t.w.Write(b)
+	if t.watch == nil {
+		return t.ctrl.Flush()
+	}
+	// The delivery barrier makes the generation check plus the actual flush
+	// atomic with respect to the recovery switch's exclusive barrier.
+	return t.watch.WithDelivery(t.ctrl.Flush)
 }
 
 var _ io.Writer = (*httpTarget)(nil)

@@ -69,7 +69,6 @@ func New(cfg Config) (*Service, error) {
 		registry:    cfg.Registry,
 		sampler:     cfg.Sampler,
 		engine:      stream.New(),
-		open:        cursor.UseStore(cfg.Store),
 		creds:       cfg.Credentials.clone(),
 		uploads:     make(chan struct{}, cfg.Uploads),
 		audits:      newAuditLedger(256),
@@ -78,6 +77,7 @@ func New(cfg Config) (*Service, error) {
 		inspections: make(chan struct{}, 2),
 		starting:    time.Now().UTC(),
 	}
+	s.open = s.openFencedObject
 	s.accepting.Store(true)
 	return s, nil
 }

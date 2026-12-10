@@ -118,6 +118,12 @@ func (e *Engine) Send(ctx context.Context, src Source, dst Destination, grant ad
 		}
 		receipt.Flush()
 	}
+	// A recovery switch or client cancellation may have landed while the
+	// final blocks were in flight. Never report complete against a context
+	// that has been canceled: the response is torn down as an explicit failure.
+	if err := ctx.Err(); err != nil {
+		return fail(out, observe.Canceled, "request_ended", err)
+	}
 	out.State = observe.Complete
 	return out
 }
