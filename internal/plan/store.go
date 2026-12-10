@@ -43,6 +43,11 @@ func (s *Store) MaxUpload() int64 {
 	return s.maxUpload
 }
 
+// Root reports the absolute application-owned data directory.
+func (s *Store) Root() string {
+	return s.root
+}
+
 func (s *Store) objectDir(tenant string) string {
 	return filepath.Join(s.root, tenant, "objects")
 }

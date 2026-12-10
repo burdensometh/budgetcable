@@ -254,6 +254,10 @@ func (s *Service) restorePolicy(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) policyError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, policy.ErrCorrupt):
+		problem(w, http.StatusInternalServerError, "policy_state_corrupt", "persisted policy state is inconsistent")
+	case errors.Is(err, policy.ErrPersist):
+		problem(w, http.StatusInternalServerError, "policy_state", "policy change could not be persisted")
 	case errors.Is(err, policy.ErrStale):
 		setRevision(w, s.manager.Current())
 		problem(w, http.StatusPreconditionFailed, "revision_changed", "read the latest policy revision")

@@ -47,10 +47,11 @@ type Manager struct {
 	history  []Snapshot
 	now      func() time.Time
 	changed  chan struct{}
+	persist  func([]Snapshot) error
 }
 
 func New(config Config, history int) (*Manager, error) {
-	if history < 1 || history > 256 {
+	if history < 1 || history > maxHistory {
 		return nil, fmt.Errorf("%w: policy history out of range", ErrInvalid)
 	}
 	if err := config.Validate(); err != nil {
@@ -71,10 +72,71 @@ func New(config Config, history int) (*Manager, error) {
 	}, nil
 }
 
+// NewFromHistory rebuilds a manager from snapshots previously produced by a
+// manager, as loaded from durable state. The retained history is capped at the
+// configured capacity and the newest snapshot becomes current.
+func NewFromHistory(history []Snapshot, capacity int) (*Manager, error) {
+	if capacity < 1 || capacity > maxHistory {
+		return nil, fmt.Errorf("%w: policy history out of range", ErrInvalid)
+	}
+	if len(history) == 0 {
+		return nil, fmt.Errorf("%w: empty policy history", ErrInvalid)
+	}
+	restored := make([]Snapshot, 0, len(history))
+	for _, snap := range history {
+		snap = snap.clone()
+		if err := snap.Config.Validate(); err != nil {
+			return nil, err
+		}
+		key, err := fingerprint(snap.Config)
+		if err != nil {
+			return nil, err
+		}
+		if key != snap.Fingerprint {
+			return nil, fmt.Errorf("%w: policy fingerprint mismatch", ErrInvalid)
+		}
+		if len(restored) > 0 && snap.Revision <= restored[len(restored)-1].Revision {
+			return nil, fmt.Errorf("%w: policy revisions are not increasing", ErrInvalid)
+		}
+		restored = append(restored, snap)
+	}
+	if len(restored) > capacity {
+		restored = restored[len(restored)-capacity:]
+	}
+	return &Manager{
+		capacity: capacity,
+		current:  restored[len(restored)-1],
+		history:  restored,
+		now:      time.Now,
+		changed:  make(chan struct{}),
+	}, nil
+}
+
+// SetPersist installs a callback invoked under the manager lock whenever the
+// current snapshot changes. The change is committed in memory only when the
+// callback succeeds.
+func (m *Manager) SetPersist(fn func([]Snapshot) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.persist = fn
+}
+
 func (m *Manager) Current() Snapshot {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.current.clone()
+}
+
+// Snapshots returns the retained history in ascending revision order, ending
+// with the current snapshot.
+func (m *Manager) Snapshots() []Snapshot {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]Snapshot, len(m.history))
+	for i, snap := range m.history {
+		out[i] = snap.clone()
+	}
+	return out
 }
 
 func (m *Manager) Watch() (Snapshot, <-chan struct{}) {
@@ -193,13 +255,21 @@ func (m *Manager) advance(config Config, key string, restored uint64) (Snapshot,
 		Fingerprint:  key,
 		AppliedAt:    m.now().UTC(),
 		RestoredFrom: restored,
-		Config:       config,
+		Config:       config.Clone(),
 	}
+	next := make([]Snapshot, 0, m.capacity)
 	if len(m.history) == m.capacity {
-		copy(m.history, m.history[1:])
-		m.history = m.history[:len(m.history)-1]
+		next = append(next, m.history[1:]...)
+	} else {
+		next = append(next, m.history...)
 	}
-	m.history = append(m.history, updated)
+	next = append(next, updated)
+	if m.persist != nil {
+		if err := m.persist(next); err != nil {
+			return Snapshot{}, err
+		}
+	}
+	m.history = next
 	m.current = updated
 	close(m.changed)
 	m.changed = make(chan struct{})

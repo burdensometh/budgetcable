@@ -44,6 +44,8 @@ The management listener uses the management token. Receive the current policy an
 
 Configuration keys are `global`, `default_tenant`, `tenants`, `transfer` and `wait_timeout_ms`. Each limit has `sessions`, `bytes` and `queued`. A tenant can also be temporarily `paused`. Transfer configuration uses `chunk_bytes`, `window_chunks`, `flush_bytes` and `write_timeout_ms`. A startup file supplied with `-policy` uses the same shape as the config in the policy response. The process keeps current policy and a bounded revision history in memory.
 
+The acknowledged policy and its retained history are also written atomically to `.policy/state.json` below the data directory, so a restart resumes at the last accepted revision and configuration instead of the `-policy` startup file. A revision quoted before an update stays stale after the restart; a process that exits midway through a policy write leaves either the previous complete document or the new one, and persisted objects and plans are unaffected.
+
 | Management path | Data |
 |---|---|
 | /admin/v1/status | PID, server instance, admission, sessions, connections and upload utilization. |

@@ -25,6 +25,8 @@ var (
 	ErrStale     = errors.New("policy generation changed")
 	ErrUnknown   = errors.New("unknown policy generation")
 	ErrExhausted = errors.New("policy generation exhausted")
+	ErrCorrupt   = errors.New("persisted policy state is inconsistent")
+	ErrPersist   = errors.New("policy state could not be persisted")
 )
 
 type Limits struct {
@@ -196,4 +198,9 @@ func fingerprint(c Config) (string, error) {
 	}
 	hash := sha256.Sum256(b)
 	return hex.EncodeToString(hash[:]), nil
+}
+
+// Fingerprint identifies a validated configuration by its canonical form.
+func Fingerprint(c Config) (string, error) {
+	return fingerprint(c)
 }

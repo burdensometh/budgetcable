@@ -164,6 +164,41 @@ func announce(path string, state readyState, out io.Writer) error {
 	return json.NewEncoder(out).Encode(state)
 }
 
+// openPolicy loads the durable policy state from the data directory when
+// present and otherwise bootstraps it from the startup configuration. The
+// returned manager writes every committed revision through to disk.
+func openPolicy(root string, startup policy.Config, capacity int, log *slog.Logger) (*policy.Manager, error) {
+	state, err := policy.OpenState(root)
+	if err != nil {
+		return nil, fmt.Errorf("policy state: %w", err)
+	}
+	history, found, err := state.Load()
+	if err != nil {
+		return nil, fmt.Errorf("policy state: %w", err)
+	}
+	var manager *policy.Manager
+	if found {
+		manager, err = policy.NewFromHistory(history, capacity)
+		if err != nil {
+			return nil, fmt.Errorf("policy state: %w", err)
+		}
+		log.Info("restored policy state", "revision", manager.Current().Revision)
+	} else {
+		manager, err = policy.New(startup, capacity)
+		if err != nil {
+			return nil, err
+		}
+		log.Info("initializing policy state", "revision", manager.Current().Revision)
+	}
+	manager.SetPersist(state.Save)
+	// Write the current snapshot immediately so a restart that happens before
+	// any update still resumes at the same accepted revision.
+	if err := state.Save(manager.Snapshots()); err != nil {
+		return nil, fmt.Errorf("policy state: %w", err)
+	}
+	return manager, nil
+}
+
 func run(ctx context.Context, o options, out io.Writer, log *slog.Logger) error {
 	cfg := policy.Default()
 	var err error
@@ -196,7 +231,7 @@ func run(ctx context.Context, o options, out io.Writer, log *slog.Logger) error 
 	if cleanup.Files > 0 {
 		log.Info("removed interrupted temporary writes", "files", cleanup.Files, "bytes", cleanup.Bytes)
 	}
-	manager, err := policy.New(cfg, o.policyHistory)
+	manager, err := openPolicy(store.Root(), cfg, o.policyHistory, log)
 	if err != nil {
 		return err
 	}
