@@ -167,8 +167,29 @@ func (s *Service) download(w http.ResponseWriter, r *http.Request, tenant string
 	}
 	defer lease.Release()
 	grant := lease.Grant()
-	handle.Grant(grant.Revision, grant.Reservation)
+	// Every admitted GET carries the policy revision it was granted under,
+	// including a request that is rejected at the plan handoff below.
 	w.Header().Set("X-Policy-Revision", strconv.FormatUint(grant.Revision, 10))
+
+	// Handoff barrier: manifest m was resolved before this request entered the
+	// admission queue. While it waited for a slot the plan may have been
+	// deleted, or deleted and republished under the same name with new content.
+	// Re-check the bound identity now, before committing any response bytes.
+	// A stale waiter receives a definitive invalidation result instead of
+	// streaming the old snapshot or silently switching to the new one; once
+	// delivery starts below, the pinned manifest and opened objects keep the
+	// original connection on the old artifact.
+	handoff, current, err := s.store.CheckHandoff(tenant, m.Name, m.Identity)
+	if err != nil {
+		handle.Finish(observe.SourceError, "handoff_check")
+		s.storageError(w, r, err)
+		return
+	}
+	if handoff != plan.HandoffValid {
+		s.handoffInvalidated(w, r, handle, m, handoff, current)
+		return
+	}
+	handle.Grant(grant.Revision, grant.Reservation)
 
 	view, err := cursor.BuildView(m, d.Span)
 	if err != nil {
@@ -217,6 +238,44 @@ func (s *Service) admissionFailure(w http.ResponseWriter, h observe.Handle, err 
 	}
 	h.Finish(state, code)
 	problem(w, status, code, "export could not enter active delivery")
+}
+
+// handoffInvalidated answers a download that waited in the admission queue
+// and whose bound plan identity no longer matches the plan at the handoff
+// boundary. The session stays bound to the identity resolved before queueing
+// and terminates as rejected with a stable reason; the client gets a clear
+// 4xx and must issue a fresh download for the current plan.
+func (s *Service) handoffInvalidated(w http.ResponseWriter, r *http.Request, handle observe.Handle, bound plan.Manifest, state plan.HandoffStatus, current plan.Manifest) {
+	// The staged ETag/Last-Modified describe the superseded snapshot and
+	// must not ride along on the invalidation receipt.
+	headers := w.Header()
+	headers.Del("ETag")
+	headers.Del("Last-Modified")
+
+	reason, code, message, status := "", "", "", http.StatusConflict
+	switch state {
+	case plan.HandoffRemoved:
+		reason, code = "plan_deleted", "plan_deleted"
+		status = http.StatusGone
+		message = "the plan was deleted while this download waited for a transfer slot; request the export again"
+	case plan.HandoffSuperseded:
+		reason, code = "plan_superseded", "plan_superseded"
+		message = "the plan was deleted and republished with different content while this download waited; request the current export again"
+	default:
+		reason, code = "plan_handoff_stale", "plan_handoff_stale"
+		message = "the plan changed while this download waited for a transfer slot; request the current export again"
+	}
+	s.logger.Warn("queued download invalidated at plan handoff",
+		"request", w.Header().Get("X-Request-Id"),
+		"session", handle.ID(),
+		"tenant", bound.Tenant,
+		"plan", bound.Name,
+		"bound_identity", bound.Identity,
+		"current_identity", current.Identity,
+		"state", reason,
+	)
+	handle.Finish(observe.Rejected, reason)
+	problem(w, status, code, message)
 }
 
 type httpTarget struct {
