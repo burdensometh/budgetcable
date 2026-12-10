@@ -20,6 +20,8 @@ type TenantStorage struct {
 	ObjectBytes    int64  `json:"object_bytes"`
 	PlanFiles      int64  `json:"plan_files"`
 	PlanBytes      int64  `json:"plan_bytes"`
+	UploadFiles    int64  `json:"upload_files"`
+	UploadBytes    int64  `json:"upload_bytes"`
 	TemporaryFiles int64  `json:"temporary_files"`
 	TemporaryBytes int64  `json:"temporary_bytes"`
 	Unrecognized   int64  `json:"unrecognized"`
@@ -112,6 +114,11 @@ func (s *Store) Inventory(ctx context.Context, tenants []string, perTenant int) 
 				return Inventory{}, err
 			}
 		}
+		if !row.Truncated {
+			if err := scanUploads(ctx, s.uploadDirectory(tenant), perTenant-row.Scanned, &row); err != nil {
+				return Inventory{}, err
+			}
+		}
 		report.Tenants = append(report.Tenants, row)
 	}
 	report.Finished = s.now().UTC()
@@ -162,6 +169,9 @@ type Cleanup struct {
 
 // CleanTemporary is run only while the caller holds the exclusive directory
 // lock and before accepting uploads. Final object and plan names are untouched.
+// Resumable upload staging (uploads/<digest>.part and its state record) is also
+// untouched so an interrupted upload can resume after restart; only orphaned
+// state-write temp files inside upload directories are removed.
 func (s *Store) CleanTemporary(ctx context.Context) (Cleanup, error) {
 	var out Cleanup
 	err := listBatches(ctx, s.root, func(entry os.DirEntry) (bool, error) {
@@ -178,6 +188,12 @@ func (s *Store) CleanTemporary(ctx context.Context) (Cleanup, error) {
 		}
 		return true, nil
 	})
+	if err != nil {
+		return out, err
+	}
+	files, bytes, err := s.sweepUploadTemps(ctx)
+	out.Files += files
+	out.Bytes += bytes
 	return out, err
 }
 
@@ -211,4 +227,39 @@ func cleanDirectory(ctx context.Context, dir string, objects bool, out *Cleanup)
 		err = errors.Join(err, syncDir(dir))
 	}
 	return err
+}
+
+// scanUploads counts committed resumable upload parts. State records are
+// metadata and contribute no payload bytes. The scan shares the per-tenant
+// entry budget with the object and plan scans.
+func scanUploads(ctx context.Context, dir string, budget int, out *TenantStorage) error {
+	seen := 0
+	return listBatches(ctx, dir, func(entry os.DirEntry) (bool, error) {
+		if seen >= budget {
+			out.Truncated = true
+			return false, nil
+		}
+		seen++
+		out.Scanned++
+		fi, err := entry.Info()
+		if os.IsNotExist(err) {
+			out.Vanished++
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !fi.Mode().IsRegular() {
+			out.Unrecognized++
+			return true, nil
+		}
+		name := entry.Name()
+		if digest, ok := strings.CutSuffix(name, uploadPartSuffix); ok && ValidDigest(digest) {
+			out.UploadFiles++
+			out.UploadBytes += fi.Size()
+		} else if !strings.HasSuffix(name, uploadStateSuffix) {
+			out.Unrecognized++
+		}
+		return true, nil
+	})
 }

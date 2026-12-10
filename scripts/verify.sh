@@ -7,3 +7,4 @@ go version
 go test -count=1 ./...
 go build -trimpath -o "$tmp/budgetcable" ./cmd/budgetcable
 python3 -B scripts/smoke.py --binary "$tmp/budgetcable"
+python3 -B scripts/resume_smoke.py --binary "$tmp/budgetcable"

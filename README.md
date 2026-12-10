@@ -23,8 +23,15 @@ Send the tenant bearer token with each request. These endpoints use the data lis
 
 | Method and path | Result |
 |---|---|
-| PUT /v1/{tenant}/objects/{digest} | Publishes bytes after checking the supplied digest. A matching re-upload is idempotent. |
-| HEAD /v1/{tenant}/objects/{digest} | Reports file length and digest label. |
+| PUT /v1/{tenant}/objects/{digest} | Publishes bytes after checking the supplied digest. A matching re-upload is idempotent. A `Content-Range` (or offset header/query) makes the same request a resumable chunk append. |
+| HEAD /v1/{tenant}/objects/{digest} | Reports file length and digest label for a published object. With `?resume=1` (or `X-Resume: 1`) on an unfinished upload it reports the retained offset instead. |
+| GET /v1/{tenant}/objects/{digest} | Returns the published object metadata. With `?resume=1` it returns the resumable upload status. |
+| POST /v1/{tenant}/uploads | Declares a digest-keyed resumable upload: `{"digest":"<sha256>","size":<total bytes>}` (also accepts `length`/`total`/`bytes` and `sha256` aliases). Returns the retained offset; idempotent for the same declaration. |
+| GET, HEAD /v1/{tenant}/uploads/{digest} | Reports `received`/`offset` retained bytes, declared `size` and `complete`. Unknown uploads return 404; treat that as offset 0. Response headers `Upload-Offset`, `X-Upload-Offset`, `X-Upload-Received`, `X-Upload-Total` and `X-Upload-Complete` carry the same values. |
+| PUT /v1/{tenant}/uploads/{digest} | Appends one chunk. Use `Content-Range: bytes <start>-<end>/<total>` (inclusive end), or `Upload-Offset`/`X-Upload-Offset` plus `?offset=` with `size`/`total`/`length`. The chunk must start exactly at the reported offset; the final chunk verifies the SHA-256 and atomically publishes the object. |
+| POST /v1/{tenant}/uploads/{digest}/complete | Verifies the fully retained upload and publishes the object (used to finish after a lost final response). |
+| DELETE /v1/{tenant}/uploads/{digest} | Discards the retained staging bytes and state. A published object is never touched. |
+| GET, HEAD /v1/{tenant}/objects/{digest}/upload and /resume | Aliases of the upload status resource. `PUT`/`POST` on the same paths append a chunk. |
 | POST /v1/{tenant}/plans | Publishes a tenant plan. The same name and draft return the existing plan. A different draft under that name conflicts. |
 | GET /v1/{tenant}/plans | Lists plans in name order. Use `after` and `limit` for paging. |
 | GET /v1/{tenant}/plans/{name} | Returns the frozen manifest. |
@@ -35,6 +42,28 @@ Send the tenant bearer token with each request. These endpoints use the data lis
 | GET /v1/{tenant}/sessions/{id} | Returns the selected session and terminal reason when available. |
 
 For a plan, supply a name and a nonempty `segments` array. Each entry contains the file digest `object`, zero-based `offset` and positive `length`. The network export concatenates these spans in submission order. Plan ETags identify the tenant, name, media type and exact ordered ranges. ETags of uploaded objects identify content digests. The optional `media_type` defaults to binary. A two-range example uses `[{"object":"<sha256>","offset":0,"length":12},{"object":"<sha256>","offset":24,"length":8}]`.
+
+## Resumable object uploads
+
+Large objects can be uploaded as a sequence of contiguous chunks keyed by the tenant and the **complete** content SHA-256. The retained prefix is durable under the application data directory (`<root>/<tenant>/uploads/<digest>.part` plus an atomic `<digest>.state.json` commit record), so a broken connection or a service restart does not lose the committed bytes. Startup cleanup removes only orphaned state-write temp files; committed resume state is never deleted.
+
+Recommended flow:
+
+1. Compute the whole file's SHA-256 `D` and length `N`. Optionally declare the session with `POST /v1/{tenant}/uploads` body `{"digest":D,"size":N}` (returns `201` for a new session or `200` with the current offset).
+2. Ask for the resume point with `GET /v1/{tenant}/uploads/{D}`. The JSON `received` (also `offset`/`bytes_received`/`uploaded`, and the `X-Upload-Offset` header) is the number of committed bytes. A `404 upload_not_found` means zero bytes are retained.
+3. Send the remaining bytes in chunks. Each chunk is a `PUT /v1/{tenant}/uploads/{D}` with `Content-Range: bytes <start>-<end>/<N>` where `<start>` equals the reported offset and `<end>` is inclusive. The server appends only at that exact offset, fsyncs the chunk and atomically advances the committed offset. Any other offset is rejected with `409 offset_mismatch` and the true retained offset in the error body and `X-Upload-Offset`; no byte is written. Malformed ranges or conflicting totals are `400`/`409`.
+4. The chunk that reaches `N` makes the server hash the complete prefix. A digest mismatch returns `400 digest_mismatch`; the staged bytes and state are retained (so the failure never corrupts prior progress), but no object is published. On a match the part is atomically renamed to `objects/<D>` and the response is `201` with the `Object` receipt (`digest`, `size`, `created:true`) and `ETag`/`Location` headers. A repeated final chunk, `POST .../complete`, or a plain whole-file `PUT /v1/{tenant}/objects/{D}` after success is idempotent and returns the existing object (`200`, `created:false`); retries never create a second object file.
+
+The same chunk protocol is available directly on `PUT /v1/{tenant}/objects/{D}` when the request carries `Content-Range`, or `Upload-Offset`/`X-Upload-Offset` with `?offset=` and a total (`size`/`total`/`length` query or `Upload-Length`/`X-Upload-Total` header). Progress aliases are `GET|HEAD /v1/{tenant}/objects/{D}/upload`, `/resume`, and `GET /v1/{tenant}/objects/{D}?resume=1`; `HEAD /v1/{tenant}/objects/{D}?resume=1` reports the offset of an unfinished upload.
+
+Invariants enforced by the store:
+
+- Before the complete digest matches, `objects/<D>` does not exist: `HEAD`/`GET` object metadata return 404 and `POST /v1/{tenant}/plans` referencing the digest fails with `404`, so the partial bytes can never be published in a plan or served by an export.
+- A chunk is committed only after its full body is read and fsynced; a chunk cut by a disconnect leaves an uncommitted tail that is truncated during recovery, so the reported offset always names a durable contiguous prefix.
+- Wrong offsets and wrong digests never mutate committed progress; concurrent chunks for one digest are serialized by a per-key lock and the process holds the exclusive data-directory lock.
+- `DELETE /v1/{tenant}/uploads/{D}` discards staging only; published objects and existing plans/exports remain usable.
+
+`scripts/resume_smoke.py` exercises this flow against a real instance, including a hard kill and restart with the same data directory and a torn chunk.
 
 Every admitted GET returns an `X-Export-Session` and `X-Policy-Revision`. A successful receipt represents the service writing the complete response to the connection. Client confirmation comes from reading all declared bytes and checking their digest. If a source or destination fails partway, the server closes the affected response and retains a failure result.
 

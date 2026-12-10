@@ -22,6 +22,13 @@ func (s *Service) putObject(w http.ResponseWriter, r *http.Request, tenant strin
 		problem(w, http.StatusBadRequest, "digest", "expected a lower-case SHA-256 digest")
 		return
 	}
+	// Range/offset-bearing PUTs to the object URL append to the durable
+	// resumable upload keyed by this digest. A plain PUT keeps the original
+	// whole-file atomic publish behavior.
+	if resumeIndicated(r) {
+		s.serveResumeChunk(w, r, tenant, digest)
+		return
+	}
 	select {
 	case s.uploads <- struct{}{}:
 		defer func() { <-s.uploads }()
@@ -49,12 +56,33 @@ func (s *Service) putObject(w http.ResponseWriter, r *http.Request, tenant strin
 func (s *Service) headObject(w http.ResponseWriter, r *http.Request, tenant string) {
 	object, err := s.store.StatObject(tenant, r.PathValue("digest"))
 	if err != nil {
+		// A HEAD to the object URL with an explicit resume/progress indicator
+		// reports the retained upload offset instead of a bare 404. Plain HEAD
+		// keeps its documented "published object only" contract.
+		if errors.Is(err, plan.ErrNotFound) && headResumeRequested(r) {
+			s.uploadStatus(w, r, tenant)
+			return
+		}
 		s.storageError(w, r, err)
 		return
 	}
 	w.Header().Set("ETag", fmt.Sprintf("%q", object.Digest))
 	w.Header().Set("Content-Length", strconv.FormatInt(object.Size, 10))
 	w.WriteHeader(http.StatusOK)
+}
+
+// headResumeRequested detects clients asking for resume progress through the
+// object URL itself.
+func headResumeRequested(r *http.Request) bool {
+	switch r.URL.Query().Get("resume") {
+	case "1", "true", "yes":
+		return true
+	}
+	switch r.URL.Query().Get("progress") {
+	case "1", "true", "yes":
+		return true
+	}
+	return r.Header.Get("X-Resume") != "" || r.Header.Get("X-Upload-Status") != ""
 }
 
 func (s *Service) listPlans(w http.ResponseWriter, r *http.Request, tenant string) {

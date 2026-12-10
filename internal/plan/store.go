@@ -23,6 +23,9 @@ type Store struct {
 	maxUpload int64
 	now       func() time.Time
 	mu        sync.RWMutex
+
+	uploadLocksMu sync.Mutex
+	uploadLocks   map[string]*sync.Mutex
 }
 
 func Open(root string, maxUpload int64) (*Store, error) {
@@ -36,7 +39,12 @@ func Open(root string, maxUpload int64) (*Store, error) {
 	if err := os.MkdirAll(absolute, 0700); err != nil {
 		return nil, err
 	}
-	return &Store{root: absolute, maxUpload: maxUpload, now: time.Now}, nil
+	return &Store{
+		root:        absolute,
+		maxUpload:   maxUpload,
+		now:         time.Now,
+		uploadLocks: make(map[string]*sync.Mutex),
+	}, nil
 }
 
 func (s *Store) MaxUpload() int64 {
