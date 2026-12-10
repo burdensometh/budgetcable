@@ -29,12 +29,15 @@ Send the tenant bearer token with each request. These endpoints use the data lis
 | GET /v1/{tenant}/plans | Lists plans in name order. Use `after` and `limit` for paging. |
 | GET /v1/{tenant}/plans/{name} | Returns the frozen manifest. |
 | DELETE /v1/{tenant}/plans/{name} | Removes the manifest when the quoted label in `If-Match` agrees. Objects are independently retained. |
-| POST /v1/{tenant}/plans/{name}/verify | Verifies referenced files in `metadata` or `sha256` mode. Accepts optional `byte_budget` and `object_limit` for bounded checks. |
+| POST /v1/{tenant}/plans/{name}/verify | Verifies referenced files in `metadata` or `sha256` mode. Accepts optional `byte_budget`, `object_limit` and `progress` for bounded, resumable checks. |
 | GET, HEAD /v1/{tenant}/exports/{name} | Returns the export or its headers. Supports a single bytes range and HTTP validators. An unsupported range unit falls back to the full entity. |
 | GET /v1/{tenant}/sessions | Lists retained sessions under the tenant with optional `state`, `after`, and `limit`. |
 | GET /v1/{tenant}/sessions/{id} | Returns the selected session and terminal reason when available. |
 
 For a plan, supply a name and a nonempty `segments` array. Each entry contains the file digest `object`, zero-based `offset` and positive `length`. The network export concatenates these spans in submission order. Plan ETags identify the tenant, name, media type and exact ordered ranges. ETags of uploaded objects identify content digests. The optional `media_type` defaults to binary. A two-range example uses `[{"object":"<sha256>","offset":0,"length":12},{"object":"<sha256>","offset":24,"length":8}]`.
+
+Verification walks the unique source files behind a plan once; repeated segments that name the same digest are checked a single time. A bounded request stops inside the byte or object budget and records its position. Passing the same `progress` token (or omitting it to use the implicit `auto` run) continues that position instead of restarting at the first object, and a digest read interrupted by the budget resumes from its saved SHA-256 midstate rather than re-reading checked bytes. The response reports `progress`, `resumed`, `attempt`, each object's `read_bytes` and a per-object `state` that locates missing, wrong-size and wrong-digest sources. An `If-Match` naming a different plan version is refused with `409 progress_conflict` for a named run, so old results never attach to replanned ranges; the implicit run restarts instead. Objects that already reached a verdict stay in the report even when a later source is missing or corrupt.
+
 
 Every admitted GET returns an `X-Export-Session` and `X-Policy-Revision`. A successful receipt represents the service writing the complete response to the connection. Client confirmation comes from reading all declared bytes and checking their digest. If a source or destination fails partway, the server closes the affected response and retains a failure result.
 

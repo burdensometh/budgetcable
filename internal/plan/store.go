@@ -23,6 +23,9 @@ type Store struct {
 	maxUpload int64
 	now       func() time.Time
 	mu        sync.RWMutex
+
+	verifyMu    sync.Mutex
+	verifyLocks map[string]*sync.Mutex
 }
 
 func Open(root string, maxUpload int64) (*Store, error) {

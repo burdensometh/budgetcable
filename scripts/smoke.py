@@ -80,6 +80,24 @@ def run(data, admin, pid):
     assert status == 200 and verified["complete"] and verified["healthy"]
     assert verified["checked_bytes"] == len(left) + len(right)
 
+    # Bounded repeats advance the implicit run instead of restarting, and the
+    # total hashed bytes still equal the sum of unique sources (no re-reads).
+    bounded = {"mode": "sha256", "byte_budget": 64, "object_limit": 1}
+    status, headers, step = call(data, "POST", "/v1/alpha/plans/sample/verify", "alpha",
+                                 bounded, {"If-Match": tag})
+    assert status == 200 and headers["X-Verify-Progress"] == "auto", (status, headers)
+    if step["complete"]:
+        raise AssertionError("a 64-byte budget cannot finish both sources in one pass")
+    attempts = 1
+    while not step["complete"]:
+        attempts += 1
+        status, _, step = call(data, "POST", "/v1/alpha/plans/sample/verify", "alpha",
+                               bounded, {"If-Match": tag})
+        assert status == 200 and step["resumed"] and step["attempt"] == attempts, step
+        assert step["checked_bytes"] <= len(left) + len(right)
+    assert step["healthy"] and step["checked_bytes"] == len(left) + len(right)
+    assert all(obj["read_bytes"] <= obj["actual_bytes"] for obj in step["results"])
+
     address = "/admin/v1/policy"
     _, _, before = call(admin, "GET", address, "admin")
     cfg = before["config"]

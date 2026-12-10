@@ -20,6 +20,7 @@ type verifyForm struct {
 	Mode        string `json:"mode"`
 	ByteBudget  *int64 `json:"byte_budget,omitempty"`
 	ObjectLimit int    `json:"object_limit,omitempty"`
+	Progress    string `json:"progress,omitempty"`
 }
 
 func (v verifyForm) options() (plan.VerifyOptions, error) {
@@ -37,11 +38,14 @@ func (v verifyForm) options() (plan.VerifyOptions, error) {
 	if limit < 1 || limit > plan.MaxSegments {
 		return plan.VerifyOptions{}, errors.New("object_limit outside supported range")
 	}
+	if v.Progress != "" && !plan.ValidProgressID(v.Progress) {
+		return plan.VerifyOptions{}, errors.New("progress must be a lowercase token")
+	}
 	switch v.Mode {
 	case "", "metadata":
-		return plan.VerifyOptions{ObjectLimit: limit}, nil
+		return plan.VerifyOptions{ObjectLimit: limit, Progress: v.Progress}, nil
 	case "sha256":
-		return plan.VerifyOptions{Digest: true, ByteBudget: budget, ObjectLimit: limit}, nil
+		return plan.VerifyOptions{Digest: true, ByteBudget: budget, ObjectLimit: limit, Progress: v.Progress}, nil
 	default:
 		return plan.VerifyOptions{}, errors.New("mode must be metadata or sha256")
 	}
@@ -75,6 +79,7 @@ func (s *Service) verifyPlan(w http.ResponseWriter, r *http.Request, tenant stri
 		return
 	}
 	w.Header().Set("ETag", strconv.Quote(v.Identity))
+	w.Header().Set("X-Verify-Progress", v.Progress)
 	writeJSON(w, http.StatusOK, v)
 }
 
@@ -129,6 +134,15 @@ func (s *Service) releaseInspection() {
 func (s *Service) inspectionError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, context.DeadlineExceeded) {
 		problem(w, http.StatusGatewayTimeout, "inspection_deadline", "inspection timed out")
+		return
+	}
+	if errors.Is(err, plan.ErrProgressConflict) {
+		problem(w, http.StatusConflict, "progress_conflict",
+			"progress checkpoint belongs to another plan version; start a new verification")
+		return
+	}
+	if errors.Is(err, plan.ErrProgressInvalid) {
+		problem(w, http.StatusBadRequest, "progress_invalid", "progress checkpoint is unusable")
 		return
 	}
 	s.storageError(w, r, err)
